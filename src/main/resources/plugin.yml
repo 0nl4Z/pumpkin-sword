@@ -1,0 +1,11 @@
+name: MieczDyniowy
+version: '1.0'
+main: pl.miecz.MieczPlugin
+api-version: '26.3'
+commands:
+  dajmiecz:
+    description: Daje Miecz Dyniowy
+    permission: miecz.admin
+permissions:
+  miecz.admin:
+    default: op
