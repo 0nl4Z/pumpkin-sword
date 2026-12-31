@@ -15,12 +15,13 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
-import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
-import org.bukkit.scheduler.BukkitRunnable;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -64,27 +65,86 @@ public final class MieczPlugin extends JavaPlugin implements Listener {
         if (!hand.hasItemMeta() || !hand.getItemMeta().getPersistentDataContainer().has(key)) return;
         if (ThreadLocalRandom.current().nextDouble(100) >= getConfig().getDouble("szansa")) return;
 
-        UUID id = victim.getUniqueId();
-        boolean active = endTick.containsKey(id);
-        endTick.put(id, Bukkit.getCurrentTick() + getConfig().getInt("sekundy") * 20);
-        if (active) return; // tylko przedluz czas
+        putPumpkin(victim);
+    }
 
-        new BukkitRunnable() {
-            @Override
-            public void run() {
-                if (!victim.isOnline() || victim.isDead() || Bukkit.getCurrentTick() >= endTick.get(id)) {
-                    endTick.remove(id);
-                    if (victim.isOnline()) {
-                        victim.sendEquipmentChange(victim, EquipmentSlot.HEAD, victim.getInventory().getHelmet());
-                        victim.updateInventory();
-                    }
-                    cancel();
-                    return;
-                }
-                // tylko obraz u ofiary, prawdziwy helm zostaje na miejscu
-                victim.sendEquipmentChange(victim, EquipmentSlot.HEAD, new ItemStack(Material.CARVED_PUMPKIN));
-            }
-        }.runTaskTimer(this, 0L, 5L);
+    private void putPumpkin(Player p) {
+        UUID id = p.getUniqueId();
+        boolean active = p.getPersistentDataContainer().has(savedKey());
+        endTick.put(id, Bukkit.getCurrentTick() + getConfig().getInt("sekundy") * 20);
+        if (!active) {
+            ItemStack helmet = p.getInventory().getHelmet();
+            // zapis w danych gracza, zeby helm nie zginal po crashu
+            p.getPersistentDataContainer().set(savedKey(), PersistentDataType.BYTE_ARRAY,
+                    helmet == null || helmet.isEmpty() ? new byte[0] : helmet.serializeAsBytes());
+            ItemStack pumpkin = new ItemStack(Material.CARVED_PUMPKIN);
+            ItemMeta meta = pumpkin.getItemMeta();
+            meta.addEnchant(Enchantment.BINDING_CURSE, 1, true);
+            meta.getPersistentDataContainer().set(key, PersistentDataType.BYTE, (byte) 1);
+            pumpkin.setItemMeta(meta);
+            p.getInventory().setHelmet(pumpkin);
+        }
+        int expected = endTick.get(id);
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            // kolejne trafienie przedluza czas, wtedy starszy timer nic nie robi
+            if (p.isOnline() && endTick.getOrDefault(id, -1) == expected) restore(p);
+        }, getConfig().getInt("sekundy") * 20L);
+    }
+
+    private NamespacedKey savedKey() {
+        return new NamespacedKey(this, "helm");
+    }
+
+    private boolean isPumpkin(ItemStack item) {
+        return item != null && item.getType() == Material.CARVED_PUMPKIN && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(key);
+    }
+
+    private ItemStack takeSaved(Player p) {
+        byte[] data = p.getPersistentDataContainer().get(savedKey(), PersistentDataType.BYTE_ARRAY);
+        p.getPersistentDataContainer().remove(savedKey());
+        endTick.remove(p.getUniqueId());
+        return data == null || data.length == 0 ? null : ItemStack.deserializeBytes(data);
+    }
+
+    private void restore(Player p) {
+        if (!p.getPersistentDataContainer().has(savedKey())) return;
+        ItemStack old = takeSaved(p);
+        ItemStack current = p.getInventory().getHelmet();
+        if (isPumpkin(current) || current == null || current.isEmpty()) {
+            p.getInventory().setHelmet(old);
+        } else if (old != null) {
+            p.getInventory().addItem(old).values()
+                    .forEach(left -> p.getWorld().dropItem(p.getLocation(), left));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onDeath(PlayerDeathEvent e) {
+        Player p = e.getPlayer();
+        if (!p.getPersistentDataContainer().has(savedKey())) return;
+        if (e.getKeepInventory()) {
+            restore(p);
+            return;
+        }
+        e.getDrops().removeIf(this::isPumpkin);
+        ItemStack old = takeSaved(p);
+        if (old != null && !old.containsEnchantment(Enchantment.VANISHING_CURSE)) e.getDrops().add(old);
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent e) {
+        restore(e.getPlayer());
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent e) {
+        restore(e.getPlayer());
+    }
+
+    @Override
+    public void onDisable() {
+        Bukkit.getOnlinePlayers().forEach(this::restore);
     }
 
     @Override
